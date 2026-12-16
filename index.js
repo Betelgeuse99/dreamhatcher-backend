@@ -68,6 +68,25 @@ function keepAlive() {
 }
 setInterval(keepAlive, 14 * 60 * 1000);
 
+// Relay a Squad webhook unchanged (raw body + original HMAC signature) to the
+// business/site that owns the transaction. Used because the shared Squad
+// account has only one webhook URL (this Render backend).
+async function relaySquadWebhook(url, rawBody, signature, label) {
+  const upstream = await axios.post(url, rawBody, {
+    headers: {
+      'Content-Type': 'application/json',
+      'x-squad-encrypted-body': signature
+    },
+    timeout: 15000,
+    maxBodyLength: Infinity,
+    maxContentLength: Infinity,
+    transformRequest: [(data) => data],
+    validateStatus: () => true
+  });
+  console.log(`Relayed ${label} Squad webhook -> HTTP ${upstream.status}`);
+  return upstream.status;
+}
+
 app.use((req, res, next) => {
   res.setTimeout(30000, () => {
     console.log(`⏰ Timeout on ${req.method} ${req.url}`);
@@ -265,13 +284,52 @@ app.post('/api/squad-webhook', async (req, res) => {
 
   try {
     const { Event, Body } = req.body;
+    const meta = (Body && Body.meta) || {};
+    const site = String(meta.site || '').toLowerCase();
+
+    // London hotspot payments are tagged meta.site="london" and belong to the
+    // London Supabase backend, not to this Render business.
+    if (site === 'london') {
+      const target = process.env.LONDON_SQUAD_WEBHOOK_URL ||
+        'https://pvslxeakzyhxfzlqakqg.supabase.co/functions/v1/hotspot/api/squad-webhook';
+      try {
+        const status = await relaySquadWebhook(target, raw, received, 'London');
+        return res.status(status >= 200 && status < 300 ? 200 : 502).json({ received: true });
+      } catch (e) {
+        console.error('London Squad webhook relay failed:', e.message);
+        return res.status(502).json({ error: 'London webhook relay failed' });
+      }
+    }
+
+    // Dashboard subscriptions (Alimu, Maktub, Gumsumi) use the same shared
+    // Squad account. Route each subscription event to its own site's handler.
+    if (String(meta.kind || '') === 'subscription') {
+      const subTargets = {
+        alimu: 'https://scarbubwnkdxarxxdzhj.supabase.co/functions/v1/hotspot/api/subscription-webhook',
+        maktub: 'https://zmolotveyvkplfrgrqqw.supabase.co/functions/v1/maktub/api/subscription-webhook',
+        gumsumi: 'https://gpcqnsmdcosdulhyseqb.supabase.co/functions/v1/hotspot/api/subscription-webhook'
+      };
+      const subSite = site || 'alimu';
+      const target = subTargets[subSite];
+      if (!target) {
+        console.log(`Ignoring subscription webhook for unknown site: ${subSite}`);
+        return res.status(200).json({ received: true });
+      }
+      try {
+        const status = await relaySquadWebhook(target, raw, received, `subscription:${subSite}`);
+        return res.status(status >= 200 && status < 300 ? 200 : 502).json({ received: true });
+      } catch (e) {
+        console.error('Subscription Squad webhook relay failed:', e.message);
+        return res.status(502).json({ error: 'Subscription webhook relay failed' });
+      }
+    }
+
     if (Event !== 'charge_successful' || !Body || Body.transaction_status !== 'Success') {
       console.log(`📝 Squad event: ${Event} / ${Body && Body.transaction_status} - ignoring`);
       return res.status(200).json({ received: true });
     }
 
     const paymentReference = Body.transaction_ref;
-    const meta = Body.meta || {};
     const macAddress = meta.mac_address || 'unknown';
     const amountNaira = Number(Body.amount) / 100;
 
